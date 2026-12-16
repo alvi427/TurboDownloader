@@ -11,6 +11,8 @@ import android.view.ViewGroup
 import android.webkit.*
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -61,7 +63,8 @@ fun AppUi(shared: String?) {
         var menu by remember { mutableStateOf(false) }
         var dlg by remember { mutableStateOf(0) }
         val all by DM.items.collectAsState()
-        val titles = listOf("Link", "Running", "Completed", "Browser")
+        val titles = listOf("Link", "Running", "Done", "Browser")
+        val pend by DM.pending.collectAsState()
         val ctx = LocalContext.current
         val br = remember { BrowserState(ctx) }
         DisposableEffect(Unit) { onDispose { br.wv.destroy() } }
@@ -102,6 +105,8 @@ fun AppUi(shared: String?) {
             }
         }
 
+        PendingDialog(pend)
+
         if (dlg == 1) {
             var n by remember { mutableStateOf(DM.conns.toFloat()) }
             AlertDialog(
@@ -114,6 +119,11 @@ fun AppUi(shared: String?) {
                         Slider(value = n, onValueChange = { n = it; DM.conns = it.toInt() }, valueRange = 1f..16f, steps = 14)
                         Text("Applies to new downloads. Higher is not always faster.",
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        var ask by remember { mutableStateOf(DM.ask) }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Ask folder before download", Modifier.weight(1f))
+                            Switch(checked = ask, onCheckedChange = { ask = it; DM.ask = it })
+                        }
                     }
                 }
             )
@@ -148,7 +158,7 @@ fun PasteTab(shared: String?, onStarted: () -> Unit) {
             Button(onClick = {
                 val links = text.lines().map { it.trim() }.filter { it.startsWith("http") }
                 if (links.isEmpty()) Toast.makeText(ctx, "No valid link", Toast.LENGTH_SHORT).show()
-                else { links.forEach { DM.add(it) }; text = ""; onStarted() }
+                else { DM.request(links.map { Req(it) }); text = ""; onStarted() }
             }) { Text("Download") }
         }
     }
@@ -229,20 +239,27 @@ class BrowserState(ctx: Context) {
     val wv: WebView = WebView(ctx).apply {
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
+        settings.databaseEnabled = true
+        settings.userAgentString = settings.userAgentString.replace("; wv", "").replace("Version/4.0 ", "")
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
         webViewClient = object : WebViewClient() {
             override fun doUpdateVisitedHistory(v: WebView, u: String, isReload: Boolean) { addr = u }
+            override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+                val u = r.url.toString()
+                val n = DM.normalize(u)
+                if (n != u) { DM.request(listOf(Req(n))); return true }
+                return false
+            }
         }
         webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(v: WebView, p: Int) { loadPct = p }
         }
         setDownloadListener { u, agent, cd, mime, _ ->
             if (u.startsWith("http")) {
-                DM.add(u, CookieManager.getInstance().getCookie(u) ?: "", agent ?: "", this.url ?: "",
-                    URLUtil.guessFileName(u, cd, mime))
-                Toast.makeText(ctx, "Download started", Toast.LENGTH_SHORT).show()
+                DM.request(listOf(Req(u, CookieManager.getInstance().getCookie(u) ?: "", agent ?: "",
+                    this.url ?: "", URLUtil.guessFileName(u, cd, mime))))
             } else {
                 Toast.makeText(ctx, "This link type isn't supported", Toast.LENGTH_SHORT).show()
             }
@@ -258,6 +275,8 @@ class BrowserState(ctx: Context) {
             !s.contains(' ') && s.contains('.') -> "https://$s"
             else -> "https://www.google.com/search?q=" + Uri.encode(s)
         }
+        val n = DM.normalize(u)
+        if (n != u) { DM.request(listOf(Req(n))); return }
         wv.loadUrl(u)
     }
 }
@@ -287,4 +306,50 @@ fun BrowserTab(br: BrowserState) {
             modifier = Modifier.fillMaxWidth().weight(1f)
         )
     }
+}
+
+
+fun dirLabel(d: String): String {
+    if (d.isEmpty()) return "Downloads (default)"
+    val seg = Uri.parse(d).lastPathSegment ?: return d
+    val vol = seg.substringBefore(':')
+    val path = seg.substringAfter(':', "")
+    return (if (vol == "primary") "Internal storage" else "SD card / USB") + "/" + path
+}
+
+@Composable
+fun PendingDialog(list: List<Req>) {
+    if (list.isEmpty()) return
+    val ctx = LocalContext.current
+    var dir by remember(list) { mutableStateOf(DM.saveDir) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            ctx.contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            DM.saveDir = uri.toString()
+            dir = uri.toString()
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { DM.cancelPending() },
+        title = { Text("Download") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val first = list[0]
+                Text(
+                    if (list.size == 1) (first.hint ?: Uri.decode(Uri.parse(first.url).lastPathSegment ?: first.url))
+                    else "${list.size} files",
+                    maxLines = 2, overflow = TextOverflow.Ellipsis
+                )
+                Text("Save to:", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(dirLabel(dir))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { picker.launch(null) }) { Text("Choose folder") }
+                    if (dir.isNotEmpty()) TextButton(onClick = { DM.saveDir = ""; dir = "" }) { Text("Default") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { DM.confirm() }) { Text("Download") } },
+        dismissButton = { TextButton(onClick = { DM.cancelPending() }) { Text("Cancel") } }
+    )
 }

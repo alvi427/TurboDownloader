@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.webkit.MimeTypeMap
 import androidx.core.content.ContextCompat
@@ -39,7 +40,8 @@ data class Item(
     val err: String = "",
     val cookie: String = "",
     val ua: String = "",
-    val ref: String = ""
+    val ref: String = "",
+    val dir: String = ""
 ) {
     val done: Long get() = seg.sum()
 }
@@ -53,7 +55,10 @@ fun fmt(b: Long): String {
     return String.format(java.util.Locale.US, "%.1f %s", v, u[i])
 }
 
+data class Req(val url: String, val cookie: String = "", val ua: String = "", val ref: String = "", val hint: String? = null)
+
 object DM {
+    val pending = MutableStateFlow<List<Req>>(emptyList())
     private lateinit var app: Context
     private lateinit var prefs: SharedPreferences
     val items = MutableStateFlow<List<Item>>(emptyList())
@@ -66,6 +71,32 @@ object DM {
         .retryOnConnectionFailure(true)
         .dispatcher(Dispatcher().apply { maxRequests = 64; maxRequestsPerHost = 32 })
         .build()
+
+    var saveDir: String
+        get() = prefs.getString("dir", "") ?: ""
+        set(v) { prefs.edit().putString("dir", v).apply() }
+
+    var ask: Boolean
+        get() = prefs.getBoolean("ask", true)
+        set(v) { prefs.edit().putBoolean("ask", v).apply() }
+
+    fun normalize(u: String): String {
+        val m = Regex("^https?://(?:www\\.)?pixeldrain\\.(?:com|net|dev)/u/([A-Za-z0-9]+)").find(u) ?: return u
+        return "https://pixeldrain.com/api/file/${m.groupValues[1]}?download"
+    }
+
+    fun request(list: List<Req>) {
+        val l = list.map { it.copy(url = normalize(it.url)) }
+        if (ask) pending.value = l else l.forEach { add(it.url, it.cookie, it.ua, it.ref, it.hint) }
+    }
+
+    fun confirm() {
+        val l = pending.value
+        pending.value = emptyList()
+        l.forEach { add(it.url, it.cookie, it.ua, it.ref, it.hint) }
+    }
+
+    fun cancelPending() { pending.value = emptyList() }
 
     var conns: Int
         get() = prefs.getInt("conns", 8)
@@ -85,14 +116,14 @@ object DM {
     private fun Item.json() = JSONObject().put("id", id).put("url", url).put("name", name)
         .put("total", total).put("conns", conns).put("ranged", ranged)
         .put("seg", JSONArray(seg)).put("state", state).put("uri", uri)
-        .put("cookie", cookie).put("ua", ua).put("ref", ref)
+        .put("cookie", cookie).put("ua", ua).put("ref", ref).put("dir", dir)
 
     private fun fromJson(o: JSONObject): Item {
         val a = o.getJSONArray("seg")
         return Item(o.getString("id"), o.getString("url"), o.getString("name"), o.getLong("total"),
             o.getInt("conns"), o.getBoolean("ranged"), List(a.length()) { a.getLong(it) },
             o.getString("state"), 0, o.getString("uri"),
-            cookie = o.optString("cookie"), ua = o.optString("ua"), ref = o.optString("ref"))
+            cookie = o.optString("cookie"), ua = o.optString("ua"), ref = o.optString("ref"), dir = o.optString("dir"))
     }
 
     private fun save() {
@@ -129,7 +160,7 @@ object DM {
     fun add(url: String, cookie: String = "", ua: String = "", ref: String = "", hint: String? = null) {
         val id = UUID.randomUUID().toString()
         val name = if (hint.isNullOrBlank()) guessName(url) else clean(hint)
-        items.update { listOf(Item(id, url, name, cookie = cookie, ua = ua, ref = ref)) + it }
+        items.update { listOf(Item(id, url, name, cookie = cookie, ua = ua, ref = ref, dir = saveDir)) + it }
         start(id)
     }
 
@@ -161,7 +192,11 @@ object DM {
         val item = items.value.firstOrNull { it.id == id }
         File(app.getExternalFilesDir(null), "$id.part").delete()
         if (deleteFile && item != null && item.uri.isNotEmpty()) {
-            runCatching { app.contentResolver.delete(Uri.parse(item.uri), null, null) }
+            runCatching {
+                val u = Uri.parse(item.uri)
+                if (DocumentsContract.isDocumentUri(app, u)) DocumentsContract.deleteDocument(app.contentResolver, u)
+                else app.contentResolver.delete(u, null, null)
+            }
         }
         items.update { l -> l.filter { x -> x.id != id } }
         save()
@@ -283,15 +318,26 @@ object DM {
     }
 
     private fun finish(id: String, name: String, part: File) {
+        val dir = items.value.first { it.id == id }.dir
         val mime = MimeTypeMap.getSingleton()
             .getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"
-        val v = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, name)
-            put(MediaStore.Downloads.MIME_TYPE, mime)
-            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        var uri: Uri? = null
+        if (dir.isNotEmpty()) {
+            uri = runCatching {
+                val tree = Uri.parse(dir)
+                val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+                DocumentsContract.createDocument(app.contentResolver, parent, mime, name)
+            }.getOrNull()
         }
-        val uri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
-            ?: throw IOException("Cannot create file")
+        if (uri == null) {
+            val v = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, name)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            uri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)
+                ?: throw IOException("Cannot create file")
+        }
         app.contentResolver.openOutputStream(uri)!!.use { o ->
             FileInputStream(part).use { it.copyTo(o, 1 shl 17) }
         }
